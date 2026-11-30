@@ -17,7 +17,7 @@ MODEL_NAME = "cnn_tcn_temp_power"
 FORMAT_VERSION = 1  # 含功率 CNN 独立保存快照及权重。
 
 # ==================== 一、训练 ====================
-BATCH_SIZE = 40  # 每次参数更新最多使用同墙、同层、同有效段的窗口数。
+BATCH_SIZE = 2  # 每次参数更新最多使用同墙、同层、同有效段的窗口数。
 EVALUATION_BATCH_SIZE = 48  # 验证、测试和训练集重评批量。
 EPOCHS = 100  # 最大训练轮数。
 PATIENCE = 10  # 按整体验证损失早停。
@@ -33,7 +33,7 @@ TRAIN_SHUFFLE_UNIT = "layer"  # 打乱各墙的训练层块，同层同段内保
 # ==================== 二、历史输入 ====================
 WINDOW_SIZE = 20  # 每个窗口覆盖最近 20 张原始图像。
 WINDOW_STRIDE = 1  # 每向前一张图产生一个候选窗口。
-FUTURE_FRAMES = 1  # 目标取窗口末尾之后第 1 张图的状态。
+FUTURE_FRAMES = 10  # 目标取窗口末尾之后第 10 张图的状态。
 IMAGE_SIZE = None  # None 保留原图，亦可设置缩放后图像尺寸。
 IMAGE_SAMPLING = "all"  # 可选 all、uniform 或 custom。
 IMAGE_STEPS = 20  # uniform 模式使用。

@@ -275,11 +275,6 @@ def main(settings=None):
     print(f"训练权重已保存，最低验证损失在第 {best_epoch} 轮。正在整理报告。", flush=True)
 
     save_reports(output / "validation", datasets["val"], best_validation, "val")
-    load_weights(model, output / BEST_LOSS_FILE, device)
-    recheck = make_loader(datasets["train"], settings, device)
-    train_result = run_loader(model, recheck, criterion, device, precision, "训练集重评")
-    train_result.update(model_epoch=best_epoch, checkpoint=BEST_LOSS_FILE)
-    save_reports(output, datasets["train"], train_result, "train")
     plot_history(output, history)
     print("训练及报告完成。用 evaluate.py 评估已保存的权重。", flush=True)
     return output
