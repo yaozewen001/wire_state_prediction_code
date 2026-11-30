@@ -70,6 +70,11 @@ EPOCHS = 100
 PATIENCE = 10  # 基础阶段按验证损失早停。
 HEAD_EPOCHS = 20  # BPM 与 frozen_head 都完整训练此轮数，匹配更新预算。
 LEARNING_RATE = 0.0001
+USE_PLATEAU_LR = False  # 基础训练设 True 后，按验证损失调整学习率。
+LR_PLATEAU_PATIENCE = 3  # 连续第 4 个验证损失无明显改善的轮次结束后降学习率。
+LR_PLATEAU_FACTOR = 0.5  # 每次把当前学习率乘以此比例。
+LR_PLATEAU_COOLDOWN = 2  # 降学习率后等待两轮，再累计未改善轮次。
+MIN_LEARNING_RATE = 1e-5  # 调度后的学习率下限。
 WEIGHT_DECAY = 0.0001
 DEVICE = "auto"
 CPU_THREADS = 8
@@ -134,6 +139,20 @@ def validate_settings(settings):
         raise ValueError("TRAIN_STAGE 请选择 foundation、bpm 或 frozen_head。")
     if settings["foundation_checkpoint"] not in ("loss", "transition_f1"):
         raise ValueError("FOUNDATION_CHECKPOINT 请选择 loss 或 transition_f1。")
+    # 旧运行的配置没有调度开关，读取时默认按固定学习率处理。
+    use_plateau_lr = settings.get("use_plateau_lr", False)
+    if type(use_plateau_lr) is not bool:
+        raise ValueError("USE_PLATEAU_LR 必须为 True 或 False。")
+    if use_plateau_lr and settings["train_stage"] == "foundation":
+        factor = settings["lr_plateau_factor"]
+        if type(factor) not in (int, float) or not 0 < factor < 1:
+            raise ValueError("LR_PLATEAU_FACTOR 必须大于 0 且小于 1。")
+        minimum_lr = settings["min_learning_rate"]
+        if type(minimum_lr) not in (int, float) or not 0 <= minimum_lr <= settings["learning_rate"]:
+            raise ValueError("MIN_LEARNING_RATE 必须介于 0 和 LEARNING_RATE 之间。")
+        for key in ("lr_plateau_patience", "lr_plateau_cooldown"):
+            if type(settings[key]) is not int or settings[key] < 0:
+                raise ValueError(f"{key.upper()} 必须为非负整数。")
     positive_keys = (
         "image_size", "window_size", "window_stride", "future_frames", "long_temperature_steps",
         "batch_size", "evaluation_batch_size", "head_batch_size", "epochs", "patience", "head_epochs",

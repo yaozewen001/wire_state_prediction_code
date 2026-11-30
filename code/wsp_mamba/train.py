@@ -191,6 +191,15 @@ def main(settings=None):
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
     print(f"总参数 {parameter_count:,} | 可训练参数 {sum(p.numel() for p in trainable):,}", flush=True)
     optimizer = torch.optim.AdamW(trainable, lr=settings["learning_rate"], weight_decay=settings["weight_decay"])
+    scheduler = None  # 固定学习率和冻结头阶段共用同一训练流程。
+    if not frozen and settings.get("use_plateau_lr", False):
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode="min",  # 以更低的验证损失为改善。
+            factor=settings["lr_plateau_factor"],
+            patience=settings["lr_plateau_patience"],
+            cooldown=settings["lr_plateau_cooldown"],
+            min_lr=settings["min_learning_rate"],
+        )
     criterion = make_criterion(class_weights, device)
     train_loader = make_loader(datasets["train"], settings, device, training=True)
     val_loader = make_loader(datasets["val"], settings, device)
@@ -201,6 +210,7 @@ def main(settings=None):
     best_validation, best_transition = None, None
     for epoch in range(1, epochs + 1):
         epoch_start = time.perf_counter()
+        learning_rate = optimizer.param_groups[0]["lr"]  # 本轮训练实际使用的学习率。
         train_loader.batch_sampler.set_epoch(epoch)
         train = run_loader(model, train_loader, criterion, device, precision, "训练", optimizer=optimizer,
                            epoch=epoch, epochs=epochs)["metrics"]
@@ -208,7 +218,8 @@ def main(settings=None):
         val = validation["metrics"]
         elapsed = time.perf_counter() - epoch_start
         row = {
-            "epoch": epoch, "train_loss": train["loss"], "val_loss": val["loss"],
+            "epoch": epoch, "learning_rate": learning_rate,
+            "train_loss": train["loss"], "val_loss": val["loss"],
             "train_macro_f1": train["macro_f1"], "val_macro_f1": val["macro_f1"], "val_accuracy": val["accuracy"],
             "train_seconds": train["seconds"], "validation_seconds": val["seconds"], "epoch_seconds": elapsed,
             "cumulative_seconds": time.perf_counter() - start_time,
@@ -240,6 +251,12 @@ def main(settings=None):
             print_epoch_summary(epoch, epochs, row, best_epoch, stale, settings["patience"], improved)
             if stale >= settings["patience"]:
                 break
+        if scheduler is not None and epoch < epochs:
+            # 用本轮已有的验证损失调度，更新值从下一轮开始使用。
+            scheduler.step(val["loss"])
+            next_lr = optimizer.param_groups[0]["lr"]
+            if next_lr < learning_rate:
+                print(f"学习率 {learning_rate:.6g} → {next_lr:.6g}，从第 {epoch + 1} 轮开始。", flush=True)
 
     summary = {
         "format_version": FORMAT_VERSION, "model_name": MODEL_NAME, "completed": True,
