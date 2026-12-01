@@ -26,6 +26,22 @@ from wall_dataset import image_positions, require_classes, save_window_report
 from wall_runtime import _save_weights, load_weights, make_criterion, setup_environment, training_run_path
 
 
+class FocalLoss(torch.nn.Module):
+    """多类 Focal Loss，返回每个预测窗口的带权损失。"""
+
+    def __init__(self, weight, gamma):
+        super().__init__()
+        self.register_buffer("weight", weight)  # 与加权交叉熵共用训练集计算出的类别权重。
+        self.gamma = gamma  # 控制易分类窗口损失的衰减程度。
+
+    def forward(self, logits, targets):
+        log_probs = torch.log_softmax(logits.float(), dim=1)  # 以 FP32 计算各类对数概率。
+        target_log_prob = log_probs.gather(1, targets[:, None]).squeeze(1)  # 每窗取真实目标类别。
+        difficulty = -torch.expm1(target_log_prob)  # 稳定计算 1 减去真实类别的预测概率。
+        focus = difficulty.clamp_min(1e-8).pow(self.gamma)  # 避免小数 gamma 在零处出现梯度奇点。
+        return -self.weight[targets] * focus * target_log_prob  # 逐窗加权，沿用原批次归约。
+
+
 def find_foundation(settings, snapshot):
     """寻找输入、参数、窗口及功率数据都与当前实验吻合的基础权重。"""
     input_keys = (
@@ -94,14 +110,15 @@ def validation_transitions(dataset, result):
     }
 
 
-def plot_history(output, history):
+def plot_history(output, history, train_loss_label="weighted CE"):
     """保留训练、验证损失和 Macro-F1 曲线。"""
     from matplotlib import pyplot as plt
 
     epochs = [row["epoch"] for row in history]
     figure, axes = plt.subplots(1, 2, figsize=(10, 4))
+    loss_labels = {"train": f"train ({train_loss_label})", "val": "val (weighted CE)"}  # 标清两条曲线的损失类型。
     for phase in ("train", "val"):
-        axes[0].plot(epochs, [row[f"{phase}_loss"] for row in history], label=phase)
+        axes[0].plot(epochs, [row[f"{phase}_loss"] for row in history], label=loss_labels[phase])
         axes[1].plot(epochs, [row[f"{phase}_macro_f1"] for row in history], label=phase)
     for axis, title in zip(axes, ("Weighted loss", "Macro F1")):
         axis.set(xlabel="Epoch", title=title)
@@ -200,7 +217,14 @@ def main(settings=None):
             cooldown=settings["lr_plateau_cooldown"],
             min_lr=settings["min_learning_rate"],
         )
-    criterion = make_criterion(class_weights, device)
+    val_criterion = make_criterion(class_weights, device)  # 验证、早停和调度沿用加权交叉熵。
+    train_criterion = val_criterion  # 加权交叉熵对照共用同一个损失对象。
+    train_loss_label = "weighted CE"  # 用于启动提示和曲线图例。
+    if settings.get("train_loss", "cross_entropy") == "focal":
+        gamma = settings.get("focal_gamma", 2.0)
+        train_criterion = FocalLoss(val_criterion.weight, gamma)  # 训练侧复用原类别权重。
+        train_loss_label = f"Focal Loss (gamma={gamma:g})"
+    print(f"训练损失 {train_loss_label} | 验证损失 加权交叉熵", flush=True)
     train_loader = make_loader(datasets["train"], settings, device, training=True)
     val_loader = make_loader(datasets["val"], settings, device)
     epochs = settings["head_epochs"] if frozen else settings["epochs"]
@@ -212,9 +236,9 @@ def main(settings=None):
         epoch_start = time.perf_counter()
         learning_rate = optimizer.param_groups[0]["lr"]  # 本轮训练实际使用的学习率。
         train_loader.batch_sampler.set_epoch(epoch)
-        train = run_loader(model, train_loader, criterion, device, precision, "训练", optimizer=optimizer,
+        train = run_loader(model, train_loader, train_criterion, device, precision, "训练", optimizer=optimizer,
                            epoch=epoch, epochs=epochs)["metrics"]
-        validation = run_loader(model, val_loader, criterion, device, precision, "验证")
+        validation = run_loader(model, val_loader, val_criterion, device, precision, "验证")
         val = validation["metrics"]
         elapsed = time.perf_counter() - epoch_start
         row = {
@@ -275,7 +299,7 @@ def main(settings=None):
     print(f"训练权重已保存，最低验证损失在第 {best_epoch} 轮。正在整理报告。", flush=True)
 
     save_reports(output / "validation", datasets["val"], best_validation, "val")
-    plot_history(output, history)
+    plot_history(output, history, train_loss_label)
     print("训练及报告完成。用 evaluate.py 评估已保存的权重。", flush=True)
     return output
 

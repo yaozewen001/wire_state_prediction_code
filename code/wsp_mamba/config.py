@@ -76,6 +76,8 @@ LR_PLATEAU_FACTOR = 0.5  # 每次把当前学习率乘以此比例。
 LR_PLATEAU_COOLDOWN = 2  # 降学习率后等待两轮，再累计未改善轮次。
 MIN_LEARNING_RATE = 1e-5  # 调度后的学习率下限。
 WEIGHT_DECAY = 0.0001
+TRAIN_LOSS = "focal"  # 训练可选 focal 或 cross_entropy，验证统一用加权交叉熵。
+FOCAL_GAMMA = 2.0  # 调节易分类窗口的损失，0 时等效于加权交叉熵。
 DEVICE = "auto"
 CPU_THREADS = 8
 NUM_WORKERS = 4 if sys.platform.startswith("linux") else 0
@@ -153,6 +155,14 @@ def validate_settings(settings):
         for key in ("lr_plateau_patience", "lr_plateau_cooldown"):
             if type(settings[key]) is not int or settings[key] < 0:
                 raise ValueError(f"{key.upper()} 必须为非负整数。")
+    train_loss = settings.get("train_loss", "cross_entropy")  # 旧结果缺此字段时按加权交叉熵读取。
+    if train_loss not in ("focal", "cross_entropy"):
+        raise ValueError('TRAIN_LOSS 请选择 "focal" 或 "cross_entropy"。')
+    focal_gamma = settings.get("focal_gamma", 2.0)  # 缺省时使用本次实验的聚焦参数。
+    if train_loss == "focal" and (
+        type(focal_gamma) not in (int, float) or not math.isfinite(focal_gamma) or focal_gamma < 0
+    ):
+        raise ValueError("FOCAL_GAMMA 必须为有限的非负数。")
     positive_keys = (
         "image_size", "window_size", "window_stride", "future_frames", "long_temperature_steps",
         "batch_size", "evaluation_batch_size", "head_batch_size", "epochs", "patience", "head_epochs",
