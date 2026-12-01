@@ -20,6 +20,7 @@ TRAIN_STAGE = "foundation"  # foundation：训练基础模型；bpm：接入匹�
 FOUNDATION_RUN_DIR = ""  # 接入 BPM 或重训对照头所用的基础运行目录；留空按当前输入配置选最近一次。
 FOUNDATION_CHECKPOINT = "loss"  # loss 选最低验证损失；transition_f1 选最佳稳定转熔断 F1。
 REFERENCE_WINDOWS = [
+     ("wall_20261007_132355", 4, 1835)
     # 每条填（训练墙文件夹名, 层号, 目标熔断帧的原始编号）。
     # 编号取自 frame_manifest.csv 的 source_frame_number。
     # 程序按 FUTURE_FRAMES 往回找有效窗口，要求输入末帧稳定。
