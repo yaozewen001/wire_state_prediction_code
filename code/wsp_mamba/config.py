@@ -47,8 +47,9 @@ IMAGE_IMAGENET_NORMALIZATION = True
 
 # ==================== 三、子模块 ====================
 SWME_WIDTH = 96  # 通过 1×1 卷积把 Atto 的 320 通道投影到此维数。
+SWME_PAIRS = 2  # 每对为 RW-M → SW-M，设 1 可使用原来的两块结构。
 SPATIAL_WINDOW_SIZE = 2  # 在特征图上按 2×2 格分窗。
-SPATIAL_SHIFT_SIZE = 1  # 第二块将窗口边界对角错开一格。
+SPATIAL_SHIFT_SIZE = 1  # 每对的第二块将窗口边界对角错开一格。
 MAMBA_STATE_DIM = 64  # SSD 状态维，每头通道数和状态维是两个参数。
 MAMBA_HEAD_DIM = 32  # 必须整除 SWME_WIDTH 的两倍。
 MAMBA_BACKEND = "auto"  # auto 在可用时用官方 CUDA SSD；torch 可用普通 PyTorch；cuda 要求官方核。
@@ -164,10 +165,11 @@ def validate_settings(settings):
         type(focal_gamma) not in (int, float) or not math.isfinite(focal_gamma) or focal_gamma < 0
     ):
         raise ValueError("FOCAL_GAMMA 必须为有限的非负数。")
+    settings.setdefault("swme_pairs", 1)  # 旧训练配置缺少对数时使用原来的一对。
     positive_keys = (
         "image_size", "window_size", "window_stride", "future_frames", "long_temperature_steps",
         "batch_size", "evaluation_batch_size", "head_batch_size", "epochs", "patience", "head_epochs",
-        "cpu_threads", "swme_width", "spatial_window_size", "spatial_shift_size", "mamba_state_dim",
+        "cpu_threads", "swme_width", "swme_pairs", "spatial_window_size", "spatial_shift_size", "mamba_state_dim",
         "mamba_head_dim", "dgf_heads", "power_feature_dim", "bpm_match_dim", "bpm_feature_dim",
         "classifier_hidden_dim",
     )
@@ -250,6 +252,9 @@ def model_options(settings, reference_count=0):
         "bpm_match_dim", "bpm_feature_dim", "classifier_hidden_dim", "dropout",
         "freeze_image_backbone", "image_imagenet_normalization",
     )
-    return dict({key: settings[key] for key in names},
-                num_classes=len(settings["class_names"]), reference_count=reference_count)
+    options = {key: settings[key] for key in names}
+    pairs = settings.get("swme_pairs", 1)
+    if pairs != 1:
+        options["swme_pairs"] = pairs  # 一对沿用旧结构字典，两对显式保存深度。
+    return dict(options, num_classes=len(settings["class_names"]), reference_count=reference_count)
 
