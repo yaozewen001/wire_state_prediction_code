@@ -138,17 +138,23 @@ class WindowMambaBlock(nn.Module):
 
 
 class ShiftedWindowMambaEncoder(nn.Module):
-    """SWME 先做 RW-M 再做 SW-M，最后逐帧汇聚空间特征。"""
+    """顺序执行若干对规则窗与移位窗块，再逐帧汇聚空间特征。"""
 
-    def __init__(self, width, window_size, shift, state_dim, head_dim, backend, shift_second):
+    def __init__(self, width, window_size, shift, state_dim, head_dim, backend, shift_second, pairs=1):
         super().__init__()
+        second_shift = shift if shift_second else 0  # 消融时每对的第二块也使用规则窗。
         self.rw_m = WindowMambaBlock(width, window_size, 0, state_dim, head_dim, backend)
-        # 消融时第二块仍有相同结构和独立权重，分窗位置改为规则网格。
-        self.sw_m = WindowMambaBlock(width, window_size, shift if shift_second else 0,
-                                    state_dim, head_dim, backend)
+        self.sw_m = WindowMambaBlock(width, window_size, second_shift, state_dim, head_dim, backend)
+        # 第一对保留旧权重名称，其余块按同样顺序创建独立参数。
+        self.extra_blocks = nn.Sequential(*(
+            WindowMambaBlock(width, window_size, block_shift, state_dim, head_dim, backend)
+            for block_shift in (0, second_shift) * (pairs - 1)
+        ))
 
     def forward(self, features):
-        return self.sw_m(self.rw_m(features)).mean(dim=(-1, -2))
+        features = self.sw_m(self.rw_m(features))  # 第一对输出仍是逐帧空间网格。
+        features = self.extra_blocks(features)  # 后续各块仍需完整空间网格。
+        return features.mean(dim=(-1, -2))  # 所有窗口块完成后再做空间汇总。
 
 
 class CausalConv1d(nn.Conv1d):

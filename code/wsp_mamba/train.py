@@ -62,7 +62,7 @@ def find_foundation(settings, snapshot):
             continue
         file, epoch = select_checkpoint(run, summary, settings["foundation_checkpoint"])
         return run, file, epoch
-    raise ValueError("未找到输入和划分都匹配的基础训练。请检查 FOUNDATION_RUN_DIR 或先按当前配置训练 foundation。")
+    raise ValueError("未找到结构、输入和划分都匹配的基础训练。请检查 FOUNDATION_RUN_DIR 和 SWME_PAIRS，或先按当前配置训练 foundation。")
 
 
 @torch.no_grad()
@@ -206,7 +206,8 @@ def main(settings=None):
 
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
-    print(f"总参数 {parameter_count:,} | 可训练参数 {sum(p.numel() for p in trainable):,}", flush=True)
+    print(f"总参数 {parameter_count:,} | 可训练参数 {sum(p.numel() for p in trainable):,}"
+          f" | SWME {settings['swme_pairs']} 对", flush=True)  # 开跑时显示实际深度。
     optimizer = torch.optim.AdamW(trainable, lr=settings["learning_rate"], weight_decay=settings["weight_decay"])
     scheduler = None  # 固定学习率和冻结头阶段共用同一训练流程。
     if not frozen and settings.get("use_plateau_lr", False):
@@ -288,6 +289,7 @@ def main(settings=None):
         "best_validation_loss": best_loss, "best_transition_f1": best_transition[0] if best_transition else None,
         "best_transition_f1_epoch": best_transition[2] if best_transition else None,
         "future_frames": settings["future_frames"], "parameters": parameter_count,
+        "swme_pairs": settings["swme_pairs"],  # 标明该跑次使用的窗口块对数。
         "reference_count": len(references), "mamba_ssd": backend,
         "stopping_reason": "patience" if not frozen and stale >= settings["patience"] else "max_epochs",
     }

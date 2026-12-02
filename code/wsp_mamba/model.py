@@ -26,7 +26,7 @@ class WindowEncoder(nn.Module):
         self.swme = ShiftedWindowMambaEncoder(
             image_width, options["spatial_window_size"], options["spatial_shift_size"],
             options["mamba_state_dim"], options["mamba_head_dim"], scan_backend,
-            options["shift_second_block"],
+            options["shift_second_block"], pairs=options.get("swme_pairs", 1),  # 旧权重按一对构建。
         )
         short_widths = options["short_temperature_channels"]
         long_widths = options["long_temperature_channels"]
