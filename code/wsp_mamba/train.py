@@ -72,6 +72,9 @@ def cache_features(model, source, device, precision, title):
     settings = source.settings
     loader = make_loader(source, settings, device)
     features = torch.empty(len(source), model.encoder.feature_dim, dtype=torch.float32)
+    tokens = None  # 基础分类头对照只需 144 维缓存。
+    if settings["train_stage"] == "bpm":
+        tokens = torch.empty(len(source), len(image_positions(settings)), settings["swme_width"], dtype=torch.float32)  # CPU 时间序列缓存。
     progress = PhaseProgress(len(loader), settings, title)
     try:
         for number, batch in enumerate(loader, start=1):
@@ -81,15 +84,20 @@ def cache_features(model, source, device, precision, title):
             if inverse is not None:
                 inverse = transfer_tensor(inverse, device, settings)
             with precision.context():
-                vectors = model.encode_window(images, histories, inverse)
+                encoded = model.encode_window(images, histories, inverse, return_tokens=tokens is not None)  # 编码一次。
+            if tokens is not None:
+                vectors, sequence = encoded  # 使用同一批次的整窗和逐帧表示。
+                tokens[batch["indices"]] = sequence.float().cpu()  # 按原始窗口索引恢复缓存顺序。
+            else:
+                vectors = encoded  # 原冻结分类头对照无需时序缓存。
             features[batch["indices"]] = vectors.float().cpu()
             last = source.windows[batch["indices"][-1]]
             progress.update(number, 0.0, last["sequence_id"], last["layer_id"])
     finally:
         progress.close()
-    if not torch.isfinite(features).all():
+    if not torch.isfinite(features).all() or (tokens is not None and not torch.isfinite(tokens).all()):
         raise ValueError("冻结编码器产生了非有限特征，请检查基础权重或混合精度。")
-    return CachedFeatureDataset(source, features)
+    return CachedFeatureDataset(source, features, tokens)  # 头部各轮不再重复读取图像。
 
 
 def validation_transitions(dataset, result):
@@ -154,6 +162,8 @@ def main(settings=None):
     require_classes(windows, len(settings["class_names"]))
     snapshot = dict(fingerprint=fingerprint, windows=windows)
     references = select_reference_windows(sequences, windows["train"], settings) if stage == "bpm" else []
+    if stage == "bpm" and len(references) != 1:  # 一条参考对应多个时间位置。
+        raise ValueError("新版 BPM 只接受一个有效的训练参考窗口，请在 REFERENCE_WINDOWS 指定一条目标帧。")
     foundation = find_foundation(settings, snapshot) if frozen else None
     if foundation:
         normalization = read_json(foundation[0] / "normalization.json")
@@ -179,13 +189,16 @@ def main(settings=None):
         base_run, file, base_epoch = foundation
         load_weights(model, base_run / file, device)
         model.freeze_encoder()
-        print(f"已加载基础第 {base_epoch} 轮权重，正在缓存训练和验证窗口特征。", flush=True)
+        print(f"已加载 {base_run.name} / {file}（第 {base_epoch} 轮），正在缓存训练和验证窗口特征。", flush=True)
         datasets = {name: cache_features(model, dataset, device, precision, f"{name} 特征缓存")
                     for name, dataset in datasets.items()}
-        # 两组冻结对照使用相同的随机种子、训练轮数、批次和优化器。
-        torch.manual_seed(settings["seed"])
-        vectors = datasets["train"].features[[row["training_window_index"] for row in references]] if references else None
-        model.reset_head(vectors)
+        torch.manual_seed(settings["seed"])  # 新增模块的初始值可复现。
+        if references:
+            options = model_options(settings, len(references))  # 新 BPM 保持分类头输入宽度。
+            model.attach_bpm(options, datasets["train"], references[0]["training_window_index"])  # 仅使用训练参考。
+            print(f"BPM {options['bpm_variant']} | 参考 {options['reference_steps']} 帧 | 继承并微调基础分类头", flush=True)
+        else:
+            model.reset_head()  # 保留原 frozen_head 对照重新初始化的行为。
         write_json(output / "foundation.json", dict(run=str(base_run), checkpoint=file, model_epoch=base_epoch))
         if references:
             write_csv(output / "reference_manifest.csv", references, list(references[0]))
@@ -254,6 +267,12 @@ def main(settings=None):
             for key in ("windows_per_second", "nominal_image_frames", "encoded_image_frames",
                         "image_encoding_reuse_fraction", "peak_gpu_allocated_gib", "peak_gpu_reserved_gib"):
                 row[f"{phase}_{key}"] = metrics[key]
+            for key, value in metrics.items():  # 保留门控总数、正负分组、辅助损失和训练目标。
+                if key.startswith("bpm_"):
+                    row[f"{phase}_{key}"] = value
+        if model.dual_bpm and model.bpm.gated:
+            row["bpm_alpha"] = torch.nn.functional.softplus(model.bpm.raw_alpha.detach()).item()  # 当前正斜率。
+            row["bpm_tau"] = model.bpm.tau.detach().item()  # 当前匹配中心。
         row.update(validation_transitions(datasets["val"], validation))
         score = row["val_transition_f1"]
         if score is not None and (best_transition is None or (score, -val["loss"]) > best_transition[:2]):
@@ -291,6 +310,7 @@ def main(settings=None):
         "future_frames": settings["future_frames"], "parameters": parameter_count,
         "swme_pairs": settings["swme_pairs"],  # 标明该跑次使用的窗口块对数。
         "reference_count": len(references), "mamba_ssd": backend,
+        "bpm_variant": settings["bpm_variant"] if references else None,  # 从摘要区分双分支及消融。
         "stopping_reason": "patience" if not frozen and stale >= settings["patience"] else "max_epochs",
     }
     # 权重与数据均已保存。先发布训练摘要，之后的出图可独立重跑。
@@ -308,4 +328,3 @@ def main(settings=None):
 
 if __name__ == "__main__":
     main()
-

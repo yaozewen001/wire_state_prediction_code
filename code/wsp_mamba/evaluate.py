@@ -16,7 +16,7 @@ else:
     from dataset import WindowDataset, load_sequences, make_loader
     from model import WSPMamba
 
-from data_utils import read_json, validate_membership
+from data_utils import read_json, validate_membership, write_csv  # 单独导出 BPM 门控，保留公共报告格式。
 from evaluation_reports import _metrics, save_evaluation_reports
 from resnet_result_reports import save_result_workbook
 from training_acceleration import PERFORMANCE_KEYS, PrecisionPolicy, transfer_tensor
@@ -102,14 +102,37 @@ def restore_model(run, settings, file, device):
 
 
 def forward_batch(model, batch, dataset, criterion, device):
-    """原图批次走公共前向，冻结阶段直接读一次抽取的窗口特征。"""
+    """训练缓存与真实图像使用同一个分类头，标签不传给门控。"""
+    settings = dataset.settings  # 读取设备传输选项。
     if isinstance(batch, dict):
-        return _batch_forward(model, batch, dataset, criterion, device)
-    features, labels, indices = batch
-    settings = dataset.settings
-    logits = model.classify_features(transfer_tensor(features, device, settings))
-    loss = criterion(logits.float(), transfer_tensor(labels, device, settings))
-    return loss, logits, labels.tolist(), indices.tolist(), 0, 0
+        if not model.dual_bpm:
+            return (*_batch_forward(model, batch, dataset, criterion, device), None)  # 基础模型及旧版评估。
+        images = transfer_tensor(batch["images"], device, settings)  # 灰度图或去重后的图像。
+        histories = transfer_tensor(batch["temperatures"], device, settings)  # 截止当前时刻的图温功率记录。
+        inverse = batch["inverse"]  # 无复用时为 None。
+        if inverse is not None:
+            inverse = transfer_tensor(inverse, device, settings)  # 恢复窗口内的时间次序。
+        logits, gate = model(images, histories, inverse, return_gate=True)  # 逐窗推理并保留门控打分。
+        labels, indices = batch["labels"], batch["indices"]  # 仅用于损失及报告。
+        sampled, actual = batch["nominal_image_frames"], batch["encoded_image_frames"]  # 保留吞吐统计。
+    else:
+        features, labels, indices = batch[:3]  # 全部冻结阶段共享整窗缓存。
+        tokens = transfer_tensor(batch[3], device, settings) if len(batch) == 4 else None  # 新 BPM 缓存。
+        features = transfer_tensor(features, device, settings)  # 读取未修正的整窗特征。
+        logits, gate = model.classify_features(features, tokens, return_gate=True)  # 复用原分类头。
+        indices, sampled, actual = indices.tolist(), 0, 0  # 缓存阶段不重复做图像编码。
+    loss = criterion(logits.float(), transfer_tensor(labels, device, settings))  # 三分类逐窗主损失。
+    return loss, logits, labels.tolist(), indices, sampled, actual, gate  # gate 是 Sigmoid 前的分数。
+
+
+def gate_focal_loss(logits, current, targets, gamma):
+    """稳定→熔断为正，稳定→稳定为负，其他窗口不参与辅助损失。"""
+    valid = (current == 0) & ((targets == 0) | (targets == 2))  # 配置校验固定类别顺序。
+    signed = torch.where(targets == 2, logits.float(), -logits.float())  # 统一为真值方向的打分。
+    ce = torch.nn.functional.softplus(-signed)  # 稳定计算负对数概率。
+    focal = ce * (-torch.expm1(-ce)).clamp_min(1e-8).pow(gamma)  # 无额外正负类权重。
+    masked = focal.masked_fill(~valid, 0.0)  # 不合格窗口梯度为零。
+    return masked.sum() / valid.sum().clamp_min(1)  # 整批没有合格窗口时辅助项为零。
 
 
 def run_loader(model, loader, criterion, device, precision, phase, *, optimizer=None, epoch=None, epochs=None):
@@ -121,18 +144,29 @@ def run_loader(model, loader, criterion, device, precision, phase, *, optimizer=
     progress = PhaseProgress(len(loader), dataset.settings, phase, epoch, epochs)
     total_loss, nominal, encoded = 0.0, 0, 0
     labels, scores, indices = [], [], []
+    gates, auxiliary_sum, objective_sum = [], 0.0, 0.0  # 门控按实际窗口顺序记录，不改变选模损失。
     try:
         with torch.set_grad_enabled(training):
             for number, batch in enumerate(loader, start=1):
                 if training:
                     optimizer.zero_grad(set_to_none=True)
                 with precision.context():
-                    losses, logits, targets, positions, sampled, actual = forward_batch(
+                    losses, logits, targets, positions, sampled, actual, gate = forward_batch(
                         model, batch, dataset, criterion, device,
                     )
                 total_loss += _batch_loss_sum(losses)
+                objective = losses.mean()  # 保留原三分类归约。
+                if gate is not None:
+                    current = [dataset.windows[i]["current_label"] for i in positions]  # 仅辅助监督使用。
+                    aux = gate_focal_loss(gate, torch.as_tensor(current, device=device),
+                                          torch.as_tensor(targets, device=device), dataset.settings["bpm_focal_gamma"])
+                    objective = objective + dataset.settings["bpm_loss_weight"] * aux  # λ 只缩放辅助损失。
+                    eligible = sum(c == 0 and y in (0, 2) for c, y in zip(current, targets))  # 按有效数汇总。
+                    auxiliary_sum += aux.detach().item() * eligible  # 统计时剔除整批无监督的情况。
+                    objective_sum += _batch_loss_sum(objective) * len(targets)  # 按批大小汇总实际反传目标。
+                    gates.append(gate.detach().float().sigmoid().cpu().numpy())  # 分离梯度，仅保留每窗 g。
                 if training:
-                    precision.backward_step(losses.mean(), model, optimizer)
+                    precision.backward_step(objective, model, optimizer)  # 验证和测试不更新参数。
                 labels.extend(targets)
                 indices.extend(positions)
                 scores.append(torch.softmax(logits.detach().float(), dim=-1).cpu().numpy())
@@ -149,7 +183,21 @@ def run_loader(model, loader, criterion, device, precision, phase, *, optimizer=
     predictions = scores.argmax(axis=1)
     metrics = _metrics(labels, predictions, dataset.settings["class_names"])
     _phase_metrics(metrics, total_loss, len(indices), device, started, nominal, encoded)
-    return dict(metrics=metrics, labels=labels, scores=scores, predictions=predictions, indices=indices)
+    result = dict(metrics=metrics, labels=labels, scores=scores, predictions=predictions, indices=indices)
+    if gates:
+        values = np.concatenate(gates)  # 与 indices 一一对应。
+        result["bpm_gate"] = values  # 回放与离线报告共用此次推理。
+        stable = np.asarray([dataset.windows[i]["current_label"] == 0 for i in indices])  # 当前真值稳定。
+        positive, negative = stable & (labels == 2), stable & (labels == 0)  # 只统计指定转变。
+        count = int(positive.sum() + negative.sum())  # 辅助监督的实际样本数。
+        metrics["bpm_gate_loss"] = auxiliary_sum / count if count else None  # 缺失不按零报告。
+        metrics["bpm_g_mean"] = float(values.mean())  # 全部窗口的门控均值。
+        if training:
+            metrics["bpm_objective"] = objective_sum / len(indices)  # 含辅助项的实际训练目标。
+        for group, mask in (("positive", positive), ("negative", negative)):
+            metrics[f"bpm_{group}_count"] = int(mask.sum())  # 同时给出分母。
+            metrics[f"bpm_{group}_g_mean"] = float(values[mask].mean()) if mask.any() else None  # 缺类留空。
+    return result
 
 
 def save_reports(destination, dataset, result, phase):
@@ -157,6 +205,13 @@ def save_reports(destination, dataset, result, phase):
     settings = dataset.settings
     names = settings["class_names"]
     save_evaluation_reports(destination, dataset, result, names, phase)
+    if "bpm_gate" in result:
+        fields = ["sequence_id", "layer_id", "end_seq_idx", "target_seq_idx", "current_state", "target_state"]
+        rows = []  # 独立逐窗表便于按墙排查高门控误报。
+        for index, g, pred in zip(result["indices"], result["bpm_gate"], result["predictions"]):
+            row = {key: dataset.windows[index][key] for key in fields}  # 保留实际时间索引和标签。
+            rows.append(dict(row, bpm_gate=float(g), predicted_state=names[pred]))  # g 不等于熔断概率。
+        write_csv(destination / "bpm_gates.csv", rows, list(rows[0]))  # 不修改公共评估逻辑。
     if phase != "train":
         # 通用报告包含逐类柱图，WSP-Mamba 按本课题的输出约定保留矩阵和曲线。
         for folder in (destination, destination / "breakoff_layers"):
@@ -187,4 +242,3 @@ def main(current=None):
 
 if __name__ == "__main__":
     main()
-

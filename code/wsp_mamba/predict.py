@@ -35,6 +35,8 @@ def main(current=None):
                                                "end_time_s", "target_time_s", "target_state")}
         row.update(predicted_state=names[prediction], future_frames=settings["future_frames"], checkpoint_epoch=epoch)
         row.update({f"score_{name}": float(score) for name, score in zip(names, scores)})
+        if "bpm_gate" in result:
+            row["bpm_gate"] = float(result["bpm_gate"][len(rows)])  # 记录同一次推理产生的门控值。
         rows.append(row)
     report_root.mkdir(parents=True, exist_ok=True)
     output = report_root / f"predictions_{wall}.csv"
@@ -45,4 +47,3 @@ def main(current=None):
 
 if __name__ == "__main__":
     main()
-
