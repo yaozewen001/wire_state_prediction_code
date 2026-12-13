@@ -223,7 +223,7 @@ class DualGatedFusion(nn.Module):
 
 
 class BreakOffPrecursorMatching(nn.Module):
-    """BPM 为每条前兆参考生成一个响应，投影成补充分类特征。"""
+    """旧版拼接式 BPM，仅用于严格恢复历史 176 维分类头。"""
 
     def __init__(self, window_dim, reference_count, match_dim, output_dim):
         super().__init__()
@@ -244,3 +244,54 @@ class BreakOffPrecursorMatching(nn.Module):
         responses = (torch.tanh(query + key) * value).sum(dim=-1) * self.scale
         return self.response_projection(responses * self.reference_weight)
 
+
+class DualBranchBPM(nn.Module):
+    """一条训练参考，逐帧交叉注意力读取内容，整窗相似度控制残差强度。"""
+
+    def __init__(self, options, window_dim):
+        super().__init__()  # 随模型保存投影参数、参考序列和参考整窗向量。
+        width = options["swme_width"]  # 每个图温时间位置的宽度，默认 96。
+        dim = options["bpm_match_dim"]  # 单头注意力和门控各自的隐层宽度，默认 64。
+        self.width = width  # 整窗向量开头的图温部分才接收修正。
+        self.temporal = options["bpm_variant"] != "gate"  # 仅门控对照不做逐帧读取。
+        self.gated = options["bpm_variant"] != "attention"  # 仅注意力对照直接加残差。
+        self.register_buffer("reference_window", torch.zeros(1, window_dim))  # 缓存融合前的整窗向量。
+        self.register_buffer("reference_tokens", torch.zeros(1, options["reference_steps"], width))  # 保留时间轴。
+        if self.temporal:
+            self.query = nn.Linear(width, dim)  # 当前窗口每帧产生一条查询。
+            self.key = nn.Linear(width, dim)  # 参考窗口每帧产生一个键。
+            self.value = nn.Linear(width, dim)  # 参考内容保留各时间位置。
+        else:
+            self.value = nn.Linear(window_dim, dim)  # 仅门控对照读取固定的整窗参考。
+        self.output = nn.Linear(dim, width)  # 将读取的内容投影回图温特征宽度。
+        nn.init.zeros_(self.output.weight)  # 初始残差为零，接入瞬间复现基础模型。
+        nn.init.zeros_(self.output.bias)  # 不引入额外的常量偏移。
+        if self.gated:
+            self.shared = nn.Linear(window_dim, dim)  # 当前和参考整窗使用同一投影。
+            self.raw_alpha = nn.Parameter(torch.tensor(10.0))  # softplus 后斜率为正，初始约 10。
+            self.tau = nn.Parameter(torch.tensor(0.0))  # 训练前用训练集相似度中位数初始化。
+
+    def similarity(self, features):
+        """用相同的投影和归一化比较整窗，训练时两侧投影均保留梯度。"""
+        current = self.shared(features).float()  # 只把冻结编码器的输出视为常量。
+        reference = self.shared(self.reference_window).float()  # 共享参数每次更新后重新投影参考。
+        return F.cosine_similarity(current, reference, dim=-1)  # 每个窗口一个相似度。
+
+    def forward(self, features, tokens):
+        """返回与基础分类头兼容的特征及门控原始分数，推理无需任何标签。"""
+        if self.temporal:
+            query = self.query(tokens)  # [批量, 当前帧数, 64]。
+            key = self.key(self.reference_tokens)  # [1, 参考帧数, 64]，在批内共享。
+            value = self.value(self.reference_tokens)  # [1, 参考帧数, 64]。
+            # 单头缩放点积注意力，沿参考帧做 softmax，不屏蔽已知参考中的任何历史位置。
+            context = F.scaled_dot_product_attention(query, key, value)
+        else:
+            context = self.value(self.reference_window).unsqueeze(1)  # 门控对照只产生一个修正方向。
+        delta = self.output(context).float()  # 先投影，再由门控统一缩放偏置和内容。
+        gate_logits = None  # 仅注意力对照不计算辅助损失。
+        if self.gated:
+            gate_logits = F.softplus(self.raw_alpha) * (self.similarity(features) - self.tau)  # 每窗一个值。
+            delta = delta * gate_logits.sigmoid()[:, None, None]  # 同一门控广播到全部帧和通道。
+        # 均值是线性运算，复用原图温均值并加上残差均值，长温度和功率原样传给分类头。
+        visual = features[:, :self.width] + delta.mean(dim=1)
+        return torch.cat((visual, features[:, self.width:]), dim=-1), gate_logits  # 默认仍为 144 维。

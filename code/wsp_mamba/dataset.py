@@ -50,17 +50,20 @@ class WindowDataset(BaseWindowDataset):
 class CachedFeatureDataset(Dataset):
     """保存同一冻结编码器一次前向得到的逐窗向量，保留原始窗口索引。"""
 
-    def __init__(self, source, features):
+    def __init__(self, source, features, tokens=None):
         self.settings = source.settings
         self.windows = source.windows
         self.sequences = source.sequences
         self.features = features
+        self.tokens = tokens  # 双分支额外保留每个窗口的逐帧图温特征，按相同索引读取。
         self.labels = torch.tensor([window["label"] for window in self.windows], dtype=torch.long)
 
     def __len__(self):
         return len(self.windows)
 
     def __getitem__(self, index):
+        if self.tokens is not None:
+            return self.features[index], self.labels[index], index, self.tokens[index]  # 每窗只取自身的历史。
         return self.features[index], self.labels[index], index
 
 
@@ -133,4 +136,3 @@ def select_reference_windows(sequences, train_windows, settings):
         if target_anchor and len(picks) > 1:
             raise ValueError(f"{wall} 第 {layer} 层有多条训练窗口指向原始目标帧 {first}，请核对帧号。")
     return [selected[index] for index in sorted(selected)]
-

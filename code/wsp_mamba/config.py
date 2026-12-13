@@ -16,7 +16,7 @@ MODEL_NAME = "wsp_mamba"
 FORMAT_VERSION = 1
 
 # ==================== 一、训练阶段与消融 ====================
-TRAIN_STAGE = "foundation"  # foundation：训练基础模型；bpm：接入匹配；frozen_head：同预算无 BPM 对照。
+TRAIN_STAGE = "bpm"  # foundation：训练基础模型；bpm：接入匹配；frozen_head：同预算无 BPM 对照。
 FOUNDATION_RUN_DIR = ""  # 接入 BPM 或重训对照头所用的基础运行目录；留空按当前输入配置选最近一次。
 FOUNDATION_CHECKPOINT = "loss"  # loss 选最低验证损失；transition_f1 选最佳稳定转熔断 F1。
 REFERENCE_WINDOWS = [
@@ -47,7 +47,7 @@ IMAGE_IMAGENET_NORMALIZATION = True
 
 # ==================== 三、子模块 ====================
 SWME_WIDTH = 96  # 通过 1×1 卷积把 Atto 的 320 通道投影到此维数。
-SWME_PAIRS = 2  # 每对为 RW-M → SW-M，设 1 可使用原来的两块结构。
+SWME_PAIRS = 1  # 每对为 RW-M → SW-M，设 1 可使用原来的两块结构。
 SPATIAL_WINDOW_SIZE = 2  # 在特征图上按 2×2 格分窗。
 SPATIAL_SHIFT_SIZE = 1  # 每对的第二块将窗口边界对角错开一格。
 MAMBA_STATE_DIM = 64  # SSD 状态维，每头通道数和状态维是两个参数。
@@ -60,7 +60,10 @@ LONG_TEMPERATURE_CHANNELS = [16, 32, 32]
 DGF_HEADS = 4
 POWER_FEATURE_DIM = 16
 BPM_MATCH_DIM = 64
-BPM_FEATURE_DIM = 32
+BPM_FEATURE_DIM = 32  # 仅用于兼容旧版拼接头及已保存的基础模型配置。
+BPM_VARIANT = "full"  # full 双分支，attention 仅时序交叉注意力，gate 仅整窗门控。
+BPM_LOSS_WEIGHT = 0.2  # 门控辅助损失系数 λ，设 0 只关闭辅助监督。
+BPM_FOCAL_GAMMA = 2.0  # 二元 Focal Loss 的 γ，不额外设置正负样本权重。
 CLASSIFIER_HIDDEN_DIM = 64
 DROPOUT = 0.2
 
@@ -200,6 +203,18 @@ def validate_settings(settings):
         if (not frames or any(type(p) is not int or not 1 <= p <= settings["window_size"] for p in frames)
                 or list(frames) != sorted(set(frames))):
             raise ValueError("CUSTOM_FRAME_POSITIONS 填写从 1 开始、递增且不重复的窗内帧号。")
+    if settings["train_stage"] == "bpm" and "bpm_variant" in settings:  # 历史结果没有此字段。
+        if settings["bpm_variant"] not in ("full", "attention", "gate"):
+            raise ValueError("BPM_VARIANT 请选择 full、attention 或 gate。")
+        for key in ("bpm_loss_weight", "bpm_focal_gamma"):  # 权重和聚焦系数均允许为零。
+            value = settings[key]  # 使用本次训练的配置。
+            if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{key.upper()} 必须是有限非负数。")
+        if not settings["use_dgf"]:
+            raise ValueError("新版 BPM 需要 DGF 池化前的逐帧特征，请开启 USE_DGF。")
+        from wall_dataset import image_positions  # 与数据加载使用同一套选帧规则。
+        if settings["bpm_variant"] != "gate" and len(image_positions(settings)) < 2:
+            raise ValueError("时序交叉注意力至少需要两张参考图，避免单位置 Softmax 恒为 1。")
     ratio = settings["temperature_samples_per_image"]
     short = settings["window_size"] * ratio
     long = settings["long_temperature_steps"]
@@ -256,5 +271,7 @@ def model_options(settings, reference_count=0):
     pairs = settings.get("swme_pairs", 1)
     if pairs != 1:
         options["swme_pairs"] = pairs  # 一对沿用旧结构字典，两对显式保存深度。
+    if reference_count and "bpm_variant" in settings:  # 不改变 foundation 和旧 BPM 的结构字典。
+        from wall_dataset import image_positions  # 保存训练时真正使用的帧数。
+        options.update(bpm_variant=settings["bpm_variant"], reference_steps=len(image_positions(settings)))
     return dict(options, num_classes=len(settings["class_names"]), reference_count=reference_count)
-

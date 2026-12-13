@@ -5,10 +5,10 @@ from torch import nn
 
 if __package__:
     from .backbone import ConvNeXtV2Atto
-    from .blocks import BreakOffPrecursorMatching, DualGatedFusion, ShiftedWindowMambaEncoder, temperature_tcn
+    from .blocks import BreakOffPrecursorMatching, DualBranchBPM, DualGatedFusion, ShiftedWindowMambaEncoder, temperature_tcn
 else:
     from backbone import ConvNeXtV2Atto
-    from blocks import BreakOffPrecursorMatching, DualGatedFusion, ShiftedWindowMambaEncoder, temperature_tcn
+    from blocks import BreakOffPrecursorMatching, DualBranchBPM, DualGatedFusion, ShiftedWindowMambaEncoder, temperature_tcn
 
 
 class WindowEncoder(nn.Module):
@@ -65,18 +65,22 @@ class WindowEncoder(nn.Module):
             images = (images - self.imagenet_mean) / self.imagenet_std
         return self.image_projection(self.atto(images))
 
-    def forward(self, frame_grids, histories):
+    def forward(self, frame_grids, histories, return_tokens=False):
         short, long, power = histories.split(self.history_sizes, dim=-1)
         image = self.swme(frame_grids)  # [批量, 图像帧数, SWME 通道]
         short_tokens = self.short_temperature(short).transpose(1, 2)
         if self.use_dgf:
-            image_temperature = self.fusion(image, short_tokens).mean(dim=1)
+            tokens = self.fusion(image, short_tokens)  # 保留当前窗口的逐帧图温特征。
+            image_temperature = tokens.mean(dim=1)  # 与原 foundation 的汇总顺序一致。
         else:
+            if return_tokens:
+                raise ValueError("图温分支未启用 DGF，无法取出其逐帧特征。")
             image_temperature = self.fusion(torch.cat((image.mean(1), short_tokens.mean(1)), dim=-1))
         # 长温度末端的 TCN 感受野覆盖配置中的完整长历史。
         temperature = self.long_temperature(long)[..., -1]
         power_features = self.power(power.squeeze(1))
-        return torch.cat((image_temperature, temperature, power_features), dim=-1)
+        window = torch.cat((image_temperature, temperature, power_features), dim=-1)  # 原始 144 维。
+        return (window, tokens) if return_tokens else window  # 只在新版 BPM 中保留池化前序列。
 
 
 class WSPMamba(nn.Module):
@@ -92,7 +96,9 @@ class WSPMamba(nn.Module):
     def _build_head(self, reference_count):
         width = self.encoder.feature_dim
         self.bpm = None
-        if reference_count:
+        if reference_count and "bpm_variant" in self.options:
+            self.bpm = DualBranchBPM(self.options, width)  # 新版只修改图温部分，分类头输入宽度保持不变。
+        elif reference_count:  # 兼容旧版 176 维拼接头。
             self.bpm = BreakOffPrecursorMatching(
                 width, reference_count, self.options["bpm_match_dim"], self.options["bpm_feature_dim"],
             )
@@ -117,16 +123,29 @@ class WSPMamba(nn.Module):
             self.encoder.eval()
         return self
 
-    def reset_head(self, references=None):
-        """第二阶段从同一冻结编码器出发，重新初始化分类头。"""
-        reference_count = 0 if references is None else len(references)
-        self._build_head(reference_count)
-        self.options["reference_count"] = reference_count
-        self.to(next(self.encoder.parameters()).device)
-        if references is not None:
-            self.bpm.reference_bank.copy_(references)
+    def reset_head(self):
+        """保留原 frozen_head 无参考对照的随机初始化。"""
+        self._build_head(0)  # 只在旧的无参考对照调用。
+        self.classifier.to(next(self.encoder.parameters()).device)  # 新头移至编码器设备。
 
-    def encode_window(self, images, histories, inverse=None):
+    @property
+    def dual_bpm(self):
+        return isinstance(self.bpm, DualBranchBPM)  # 区分新头、历史拼接头和基础模型。
+
+    @torch.no_grad()
+    def attach_bpm(self, options, train_cache, reference_index):
+        """接入新分支并继承已加载的分类头，参考和门控初始化均只用训练缓存。"""
+        device = next(self.parameters()).device  # 编码器和分类头已经在目标设备。
+        self.options = dict(options)  # 与本次序列长度及消融设置一致。
+        self.bpm = DualBranchBPM(options, self.encoder.feature_dim).to(device)  # 只初始化新增模块。
+        self.bpm.reference_window.copy_(train_cache.features[reference_index:reference_index + 1])  # 整窗参考。
+        self.bpm.reference_tokens.copy_(train_cache.tokens[reference_index:reference_index + 1])  # 逐帧参考。
+        if self.bpm.gated:
+            chunks = train_cache.features.split(1024)  # 分批初始化，避免将整份缓存搬入显存。
+            scores = torch.cat([self.bpm.similarity(part.to(device)) for part in chunks])  # 仅训练窗口。
+            self.bpm.tau.copy_(scores.median())  # 此后中心阈值与分类头共同训练。
+
+    def encode_window(self, images, histories, inverse=None, *, return_tokens=False):
         """由全窗图像或本批唯一图像组装逐帧网格。"""
         if inverse is None:
             batch, frames = images.shape[:2]
@@ -135,16 +154,22 @@ class WSPMamba(nn.Module):
         else:
             unique = self.encoder.encode_frames(images)
             grids = unique[inverse]  # 按每窗原始时间次序还原。
-        return self.encoder(grids, histories)
+        return self.encoder(grids, histories, return_tokens=return_tokens)  # 共享帧与普通批次走同一编码器。
 
-    def classify_features(self, features):
-        if self.bpm is not None:
-            features = torch.cat((features, self.bpm(features)), dim=-1)
-        return self.classifier(features)
+    def classify_features(self, features, tokens=None, *, return_gate=False):
+        gate_logits = None  # 无门控的历史模型继续返回三类分数。
+        if self.dual_bpm:
+            features, gate_logits = self.bpm(features, tokens)  # 门控训练使用未过 Sigmoid 的分数。
+        elif self.bpm is not None:
+            features = torch.cat((features, self.bpm(features)), dim=-1)  # 旧版拼接头仅用于恢复。
+        logits = self.classifier(features)  # 新版继承原分类头并继续微调。
+        return (logits, gate_logits) if return_gate else logits  # 保留普通推理接口。
 
-    def forward(self, images, histories):
-        return self.classify_features(self.encode_window(images, histories))
+    def forward(self, images, histories, inverse=None, *, return_gate=False):
+        encoded = self.encode_window(images, histories, inverse, return_tokens=self.dual_bpm)  # 单次编码。
+        if self.dual_bpm:
+            return self.classify_features(*encoded, return_gate=return_gate)  # 同时使用整窗和序列。
+        return self.classify_features(encoded, return_gate=return_gate)  # 保持旧权重输出不变。
 
     def forward_shared_frames(self, images, inverse, histories):
-        return self.classify_features(self.encode_window(images, histories, inverse))
-
+        return self.forward(images, histories, inverse)  # 批内去重和独立窗口共享同一路径。
