@@ -19,6 +19,7 @@ else:
 from data_utils import read_json, validate_membership
 from resnet_result_reports import require_result_workbook
 from training_acceleration import PERFORMANCE_KEYS, PrecisionPolicy
+import inference_speed  # 六个模型共用同一套单窗测速。
 from training_console import PhaseProgress
 from wall_runtime import (_batch_forward, _batch_loss_sum, _phase_metrics, _phase_start, load_weights,
                           make_criterion, make_loader, setup_environment, training_run_sort_key)
@@ -50,6 +51,13 @@ def main():  # 在 IDE 运行本文件评估已保存的权重。
     criterion = make_criterion(configuration["class_weights"], device)
     selector = current["evaluation_split"]
     splits = {"all": ("train", "val", "test"), "both": ("val", "test")}.get(selector, (selector,))
+    if inference_speed.SPEED_MODE != "off":  # 在 code/inference_speed.py 统一设置六个模型的测速模式。
+        phase = splits[-1]  # 只测所选的最后一个集合，both 和 all 均只测测试集。
+        samples = WindowDataset(sequences, snapshot["windows"][phase], settings, normalization)  # 按所选权重恢复真实输入。
+        inference_speed.benchmark(model, samples, device, precision, report_root / PHASE_DIRS[phase],  # 单窗测速不改评估批量。
+                                  phase, checkpoint, model_epoch)  # 与本次评估使用同一份权重及精度。
+        if inference_speed.SPEED_MODE == "only":  # 仅测速时跳过原有整集推理和报告。
+            return report_root  # 已有准确率和图表保持不变。
     for phase in splits:
         dataset = WindowDataset(sequences, snapshot["windows"][phase], settings, normalization)
         loader = make_loader(dataset, settings, device=device, evaluation=True)
