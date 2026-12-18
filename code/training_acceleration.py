@@ -31,7 +31,8 @@ def execution_policy(settings, deterministic_images=True):  # 保证批处理和
     model = settings.get("model_name")
     fixed_bn = bool(settings.get("freeze_image_backbone", False) or settings.get("freeze_backbone_batch_norm", False))
     standard_resnet = model in ("resnet34_ms_tcn", "resnet34_convlstm")
-    power_resnet = model in ("resnet34_ms_tcn_temp_power", "resnet34_lstm_temp_power", "resnet34_convlstm_temp_power")
+    power_resnet = model in ("resnet34_ms_tcn_temp_power", "resnet34_lstm_temp_power", "resnet34_convlstm_temp_power",
+                             "resnet34_transformer_temp_power")
     power_cnn = model in ("cnn_lstm_temp_power", "cnn_tcn_temp_power")  # 灰度 CNN 没有批归一化或随机层。
     enabled = requested and (power_cnn or power_resnet or (standard_resnet and fixed_bn))
     reuse = enabled and (power_cnn or fixed_bn) and deterministic_images and bool(settings.get("reuse_image_features", False))

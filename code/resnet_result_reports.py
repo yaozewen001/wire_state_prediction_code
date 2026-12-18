@@ -10,7 +10,7 @@ from data_utils import read_json  # 沿用项目的 UTF-8 报告读取接口。
 
 RESNET_RESULT_MODELS = ("resnet34_ms_tcn", "resnet34_convlstm",
                         "resnet34_ms_tcn_temp_power", "resnet34_lstm_temp_power", "resnet34_convlstm_temp_power",
-                        "cnn_lstm_temp_power", "cnn_tcn_temp_power")  # ResNet34 和含功率 CNN 对照使用同一报表。
+                        "resnet34_transformer_temp_power", "cnn_lstm_temp_power", "cnn_tcn_temp_power")  # ResNet34 和含功率 CNN 对照使用同一报表。
 SPLITS = (("val", "validation", "验证集"), ("test", "evaluation", "测试集"))  # 工作簿固定按验证、测试排列。
 CLASS_LABELS = {"stable": "稳定", "stubbing": "顶丝", "breakoff": "熔断", "non_breakoff": "非熔断"}  # 表内使用中文状态。
 PERCENT = "0.00%"  # 单元格仍保存可计算的数值。
