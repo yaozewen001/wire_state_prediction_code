@@ -127,10 +127,25 @@ class ResNet34TransformerTempPower(nn.Module):
         return self.backbone(images)  # 每张图经全局池化形成一个 512 维向量。
 
     def _encode_image_history(self, encoded):
-        projected = self.image_projection(encoded)  # 每个历史帧是一个时序 token。
-        positions = self.image_position_embedding(self.image_frame_positions).to(projected.dtype)  # 稀疏选帧也保留窗内原偏移。
-        history = self.image_encoder(projected + positions.unsqueeze(0))  # 在全部已观测帧之间做自注意力。
-        return history[:, -1]  # 取最后一个已选历史帧的输出，供未来窗目标分类。
+        if encoded.is_cuda:
+            # 仅为轻量时序分支关闭 AMP，并明确使用 PyTorch 数学注意力。
+            from torch.backends.cuda import sdp_kernel
+
+            try:
+                from torch.nn.attention import SDPBackend, sdpa_kernel
+            except ImportError:
+                attention = sdp_kernel(enable_flash=False, enable_math=True, enable_mem_efficient=False)
+            else:
+                attention = sdpa_kernel(SDPBackend.MATH)
+            with torch.cuda.amp.autocast(enabled=False), attention:
+                return self._transformer_history(encoded.float())
+        return self._transformer_history(encoded)
+
+    def _transformer_history(self, encoded):
+        projected = self.image_projection(encoded)  # 每张历史图对应一个序列项。
+        positions = self.image_position_embedding(self.image_frame_positions).to(projected.dtype)
+        history = self.image_encoder(projected + positions.unsqueeze(0))
+        return history[:, -1]  # 取最后一个已选历史帧的输出。
 
     def train(self, mode=True):  # 公共训练器每轮调用model.train()时仍遵守BN配置。
         super().train(mode)  # 正常切换TCN、投影层和分类头的Dropout。

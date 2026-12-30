@@ -189,7 +189,21 @@ def train_one_epoch(model, loader, criterion, optimizer, device, precision, epoc
                     losses, logits, truth, batch_indices, batch_nominal, batch_encoded = _batch_forward(
                         model, batch, loader.dataset, criterion, device,
                     )
-                loss_sum = _batch_loss_sum(losses)
+                try:
+                    loss_sum = _batch_loss_sum(losses)
+                except RuntimeError as error:
+                    # 保留出错窗口的来源，并检查实际传入的图温功率和分类输出。
+                    source = [loader.dataset.windows[index] for index in batch_indices]
+                    windows = [(row["sequence_id"], row["layer_id"], row["end_seq_idx"]) for row in source]
+                    histories = batch["temperatures"] if isinstance(batch, dict) else torch.stack([item[1] for item in batch])
+                    inputs = torch.split(histories, model.history_lengths, dim=-1)
+                    bad = [name for name, value in zip(("短温度", "长温度", "功率"), inputs)
+                           if not torch.isfinite(value).all().item()]
+                    if not torch.isfinite(logits).all().item():
+                        bad.append("分类输出")
+                    if not bad:
+                        bad.append("损失或类别权重")
+                    raise RuntimeError(f"第 {epoch} 轮第 {number} 批出现非有限值。检查结果 {bad}。墙、层、窗口末帧 {windows}") from error
                 precision.backward_step(losses.mean(), model, optimizer)  # 反向传播并更新一次参数。
                 total_loss += loss_sum
                 nominal += batch_nominal

@@ -27,7 +27,7 @@ SAVE_EPOCH_CHECKPOINTS = False  # 默认只保存最低验证损失和最佳稳�
 DEVICE = "auto"  # 自动选 GPU，亦可明确选择 "cpu" 或 "cuda"。
 NUM_WORKERS = 2 if sys.platform.startswith("linux") else 0  # Windows IDE 默认使用主进程读图。
 CPU_THREADS = 8  # PyTorch 在主进程执行 CPU 算子时使用的线程数。
-AMP_ENABLED = True  # CUDA 可用时自动选择混合精度。
+AMP_ENABLED = False  # 默认使用 FP32，避免 GPU 上混合精度导致首批损失出现非有限值。
 REUSE_IMAGE_FEATURES = True  # 复用同批内相同图片的 ResNet34 编码。
 
 # ==================== 二、历史和数据 ====================
